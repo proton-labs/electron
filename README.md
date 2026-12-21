@@ -1,5 +1,10 @@
 # Electron
 
+[![PDS Skeleton](https://img.shields.io/badge/pds-skeleton-blue.svg?style=flat)](https://github.com/php-pds/skeleton)
+[![PHP Version](https://img.shields.io/badge/%5E8.6-blue?logo=php&label=php&color=%23777BB4)](https://php.net)
+[![GitHub License](https://img.shields.io/github/license/proton-labs/electron)](LICENSE)
+
+
 Reactive Saga and Process Manager library for **PHP 8.6+**, built on top of `proton-labs/proton` and `proton-labs/neutron`.
 
 ## Installation
@@ -146,3 +151,7 @@ Dependency boundaries enforced by Deptrac (`deptrac.yaml`):
 ```bash
 docker compose run --rm php composer check
 ```
+
+## License
+
+[![GitHub License](https://img.shields.io/github/license/proton-labs/proton)](LICENSE)
