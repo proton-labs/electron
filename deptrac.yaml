@@ -1,0 +1,45 @@
+deptrac:
+  paths:
+    - ./src
+  exclude_files:
+    - '#.*test.*#'
+  layers:
+    - name: Proton
+      collectors:
+        - type: classLike
+          value: ^Proton\\.*
+    - name: Neutron
+      collectors:
+        - type: classLike
+          value: ^Neutron\\.*
+    - name: Saga
+      collectors:
+        - type: classLike
+          value: ^Electron\\Saga\\.*
+    - name: Routing
+      collectors:
+        - type: classLike
+          value: ^Electron\\Routing\\.*
+    - name: Persistence
+      collectors:
+        - type: classLike
+          value: ^Electron\\Persistence\\.*
+    - name: Execution
+      collectors:
+        - type: classLike
+          value: ^Electron\\Execution\\.*
+  ruleset:
+    Saga:
+      - Proton
+      - Neutron
+    Routing:
+      - Proton
+    Persistence:
+      - Proton
+      - Neutron
+      - Saga
+    Execution:
+      - Proton
+      - Saga
+      - Routing
+      - Persistence
