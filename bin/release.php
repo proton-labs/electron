@@ -24,26 +24,57 @@ $lastTag = $exitCode === 0 && isset($lastTagOutput[0]) ? trim($lastTagOutput[0])
 $range = $lastTag !== null ? "{$lastTag}..HEAD" : 'HEAD';
 exec("git log {$range} --no-merges --grep=\"^chore(release):\" --invert-grep --pretty=format:\"%s (%h)\"", $commits);
 
-$notes = ["## [{$tag}] - {$date}", ''];
+$features = [];
+$fixes = [];
+$other = [];
 
-if ($commits === []) {
-    $notes[] = '- Initial release';
-} else {
-    foreach ($commits as $commit) {
-        $notes[] = "- {$commit}";
+foreach ($commits as $commit) {
+    if (preg_match('/^feat(?:\(([^)]+)\))?:\s*(.+)$/', $commit, $m)) {
+        $features[] = $m[1] !== '' ? "- **{$m[1]}**: {$m[2]}" : "- {$m[2]}";
+    } elseif (preg_match('/^fix(?:\(([^)]+)\))?:\s*(.+)$/', $commit, $m)) {
+        $fixes[] = $m[1] !== '' ? "- **{$m[1]}**: {$m[2]}" : "- {$m[2]}";
+    } else {
+        $other[] = "- {$commit}";
     }
 }
 
-$notes[] = '';
+$notes = ["## [{$tag}] - {$date}", ''];
+
+if ($features !== []) {
+    $notes[] = '### Features';
+    $notes[] = '';
+    array_push($notes, ...$features, '');
+}
+
+if ($fixes !== []) {
+    $notes[] = '### Bug Fixes';
+    $notes[] = '';
+    array_push($notes, ...$fixes, '');
+}
+
+if ($other !== []) {
+    $notes[] = '### Documentation & Tooling';
+    $notes[] = '';
+    array_push($notes, ...$other, '');
+}
+
+if ($features === [] && $fixes === [] && $other === []) {
+    $notes[] = '- Maintenance release';
+    $notes[] = '';
+}
+
 $entry = implode("\n", $notes);
 
 $changelogFile = __DIR__ . '/../CHANGELOG.md';
-$existing = file_exists($changelogFile) ? (string) file_get_contents($changelogFile) : "# Changelog\n\n";
+$header = "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\n";
+$existing = file_exists($changelogFile) ? (string) file_get_contents($changelogFile) : $header;
 
-if (str_starts_with($existing, "# Changelog\n\n")) {
+if (str_starts_with($existing, $header)) {
+    $updated = $header . $entry . substr($existing, strlen($header));
+} elseif (str_starts_with($existing, "# Changelog\n\n")) {
     $updated = "# Changelog\n\n{$entry}" . substr($existing, strlen("# Changelog\n\n"));
 } else {
-    $updated = "# Changelog\n\n{$entry}{$existing}";
+    $updated = "{$header}{$entry}{$existing}";
 }
 
 file_put_contents($changelogFile, $updated);
