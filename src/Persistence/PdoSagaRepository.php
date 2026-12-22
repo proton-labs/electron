@@ -153,13 +153,20 @@ final readonly class PdoSagaRepository implements SagaRepository
         $saga->incrementVersion();
     }
 
+    private function driverName(): string
+    {
+        $driver = $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+
+        return \is_string($driver) ? $driver : '';
+    }
+
     private function migrateLegacySchemaIfNeeded(): void
     {
         if (!$this->needsLegacyMigration()) {
             return;
         }
 
-        $driver = $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+        $driver = $this->driverName();
         $hasOutbox = $this->hasColumn('outbox_payload');
         $outboxSelect = $hasOutbox ? 'outbox_payload' : "'[]'";
 
@@ -195,16 +202,55 @@ final readonly class PdoSagaRepository implements SagaRepository
             return;
         }
 
-        if (!$hasOutbox) {
-            $this->pdo->exec(\sprintf(
-                "ALTER TABLE %s ADD COLUMN outbox_payload TEXT NOT NULL DEFAULT '[]'",
-                $this->tableName,
-            ));
+        if ($driver === 'pgsql') {
+            if (!$hasOutbox) {
+                $this->pdo->exec(\sprintf(
+                    "ALTER TABLE %s ADD COLUMN outbox_payload TEXT NOT NULL DEFAULT '[]'",
+                    $this->tableName,
+                ));
+            }
+
+            if (!$this->hasCompositePrimaryKey()) {
+                $pkConstraint = $this->findPostgresPrimaryKeyConstraint();
+                if ($pkConstraint !== null) {
+                    $this->pdo->exec(\sprintf(
+                        'ALTER TABLE %s DROP CONSTRAINT %s',
+                        $this->tableName,
+                        $pkConstraint,
+                    ));
+                }
+
+                $this->pdo->exec(\sprintf(
+                    'ALTER TABLE %s ADD PRIMARY KEY (saga_type, saga_id)',
+                    $this->tableName,
+                ));
+            }
+
+            return;
         }
 
-        $this->pdo->exec(\sprintf('ALTER TABLE %s DROP PRIMARY KEY', $this->tableName));
-        $this->pdo->exec(\sprintf(
-            'ALTER TABLE %s ADD PRIMARY KEY (saga_type, saga_id)',
+        if ($driver === 'mysql') {
+            if (!$hasOutbox) {
+                $this->pdo->exec(\sprintf(
+                    "ALTER TABLE %s ADD COLUMN outbox_payload TEXT NOT NULL DEFAULT ('[]')",
+                    $this->tableName,
+                ));
+            }
+
+            if (!$this->hasCompositePrimaryKey()) {
+                $this->pdo->exec(\sprintf('ALTER TABLE %s DROP PRIMARY KEY', $this->tableName));
+                $this->pdo->exec(\sprintf(
+                    'ALTER TABLE %s ADD PRIMARY KEY (saga_type, saga_id)',
+                    $this->tableName,
+                ));
+            }
+
+            return;
+        }
+
+        throw new RuntimeException(\sprintf(
+            'Unsupported PDO driver "%s" for automatic legacy schema migration of table "%s".',
+            $driver,
             $this->tableName,
         ));
     }
@@ -220,7 +266,7 @@ final readonly class PdoSagaRepository implements SagaRepository
 
     private function hasColumn(string $columnName): bool
     {
-        $driver = $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+        $driver = $this->driverName();
 
         if ($driver === 'sqlite') {
             $statement = $this->pdo->query(\sprintf('PRAGMA table_info(%s)', $this->tableName));
@@ -239,8 +285,20 @@ final readonly class PdoSagaRepository implements SagaRepository
             return false;
         }
 
+        if ($driver === 'pgsql') {
+            $statement = $this->pdo->prepare(
+                'SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = :table_name AND column_name = :column_name',
+            );
+            $statement->execute([
+                'table_name' => $this->tableName,
+                'column_name' => $columnName,
+            ]);
+
+            return $statement->fetchColumn() !== false;
+        }
+
         $statement = $this->pdo->prepare(
-            'SELECT 1 FROM information_schema.columns WHERE table_name = :table_name AND column_name = :column_name',
+            'SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = :table_name AND column_name = :column_name',
         );
         $statement->execute([
             'table_name' => $this->tableName,
@@ -252,7 +310,7 @@ final readonly class PdoSagaRepository implements SagaRepository
 
     private function hasCompositePrimaryKey(): bool
     {
-        $driver = $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+        $driver = $this->driverName();
 
         if ($driver === 'sqlite') {
             $statement = $this->pdo->query(\sprintf('PRAGMA table_info(%s)', $this->tableName));
@@ -272,13 +330,45 @@ final readonly class PdoSagaRepository implements SagaRepository
             return \in_array('saga_type', $pkColumns, true) && \in_array('saga_id', $pkColumns, true);
         }
 
+        if ($driver === 'pgsql') {
+            $statement = $this->pdo->prepare(
+                "SELECT COUNT(*) FROM information_schema.table_constraints tc
+                 JOIN information_schema.key_column_usage kcu
+                   ON tc.constraint_name = kcu.constraint_name
+                  AND tc.table_schema = kcu.table_schema
+                 WHERE tc.table_schema = current_schema()
+                   AND tc.table_name = :table_name
+                   AND tc.constraint_type = 'PRIMARY KEY'",
+            );
+            $statement->execute(['table_name' => $this->tableName]);
+
+            return (int) $statement->fetchColumn() >= 2;
+        }
+
         $statement = $this->pdo->prepare(
             "SELECT COUNT(*) FROM information_schema.key_column_usage
-             WHERE table_name = :table_name AND constraint_name LIKE '%pkey%'",
+             WHERE table_schema = DATABASE()
+               AND table_name = :table_name
+               AND constraint_name = 'PRIMARY'",
         );
         $statement->execute(['table_name' => $this->tableName]);
 
         return (int) $statement->fetchColumn() >= 2;
+    }
+
+    private function findPostgresPrimaryKeyConstraint(): ?string
+    {
+        $statement = $this->pdo->prepare(
+            "SELECT constraint_name FROM information_schema.table_constraints
+             WHERE table_schema = current_schema()
+               AND table_name = :table_name
+               AND constraint_type = 'PRIMARY KEY'",
+        );
+        $statement->execute(['table_name' => $this->tableName]);
+
+        $name = $statement->fetchColumn();
+
+        return \is_string($name) && $name !== '' ? $name : null;
     }
 
     /**
