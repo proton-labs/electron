@@ -137,7 +137,26 @@ $eventBus->subscribe(SeatReserved::class, $manager);
 $eventBus->subscribe(TicketIssued::class, $manager);
 ```
 
+## CLI Outbox Recovery
+
+Register your `SagaManager` instances in `SagaManagerRegistry` and expose `RecoverSagaCommand` in your Symfony Console application:
+
+```php
+$registry = new SagaManagerRegistry([
+    'booking' => $bookingSagaManager,
+]);
+
+$application->add(new RecoverSagaCommand($registry));
+```
+
+Re-dispatch pending outbox commands for a specific saga instance:
+
+```bash
+php bin/console electron:saga:recover booking booking-123
+```
+
 ## Documentation
+
 
 * **C4 Architecture Model** — System Context, Container, and Component diagrams in [`docs/architecture/c4-model.md`](docs/architecture/c4-model.md)
 * **Architecture Decision Records (ADRs)** — key design decisions indexed in [`docs/adr/README.md`](docs/adr/README.md)
@@ -150,6 +169,7 @@ Dependency boundaries enforced by Deptrac (`deptrac.yaml`):
 * `Electron\Routing` -> `Proton`
 * `Electron\Persistence` -> `Proton`, `Neutron`, `Electron\Saga`
 * `Electron\Execution` -> `Proton`, `Electron\Saga`, `Electron\Routing`, `Electron\Persistence`
+* `Electron\Console` -> `Electron\Saga`, `Electron\Execution`
 
 ## Quality & Testing
 
