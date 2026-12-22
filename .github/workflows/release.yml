@@ -19,23 +19,25 @@ jobs:
       - name: Extract changelog entry
         id: changelog
         run: |
-          TAG="${GITHUB_REF#refs/tags/}"
-          BODY=$(awk -v tag="## [${TAG}]" '
-            $0 ~ "^" quotemeta(tag) { found=1; next }
-            found && /^## \[/ { exit }
-            found { print }
-            function quotemeta(s) {
-              gsub(/[][(){}.^$?*+|\\]/, "\\\\&", s)
-              return s
-            }
-          ' CHANGELOG.md)
-          {
-            echo "body<<EOF"
-            echo "${BODY}"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import os, re
+
+          tag = os.environ["GITHUB_REF"].removeprefix("refs/tags/")
+          with open("CHANGELOG.md", encoding="utf-8") as f:
+              content = f.read()
+
+          pattern = rf"^## \[{re.escape(tag)}\][^\n]*\n+(.*?)(?=\n## \[|\Z)"
+          match = re.search(pattern, content, flags=re.MULTILINE | re.DOTALL)
+          body = match.group(1).strip() if match else f"Release {tag}"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write("body<<EOF\n")
+              out.write(body + "\n")
+              out.write("EOF\n")
+          PY
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           body: ${{ steps.changelog.outputs.body }}
+          generate_release_notes: false
