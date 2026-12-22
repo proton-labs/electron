@@ -28,6 +28,10 @@ deptrac:
       collectors:
         - type: classLike
           value: ^Electron\\Execution\\.*
+    - name: Console
+      collectors:
+        - type: classLike
+          value: ^Electron\\Console\\.*
   ruleset:
     Saga:
       - Proton
@@ -43,3 +47,6 @@ deptrac:
       - Saga
       - Routing
       - Persistence
+    Console:
+      - Saga
+      - Execution
