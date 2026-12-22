@@ -142,11 +142,11 @@ $eventBus->subscribe(TicketIssued::class, $manager);
 Register your `SagaManager` instances in `SagaManagerRegistry` and expose `RecoverSagaCommand` in your Symfony Console application:
 
 ```php
-\$registry = new SagaManagerRegistry([
-    'booking' => \$bookingSagaManager,
+$registry = new SagaManagerRegistry([
+    'booking' => $bookingSagaManager,
 ]);
 
-application->add(new RecoverSagaCommand(registry));
+$application->add(new RecoverSagaCommand($registry));
 ```
 
 Re-dispatch pending outbox commands for a specific saga instance:
