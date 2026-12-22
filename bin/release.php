@@ -22,7 +22,7 @@ exec('git describe --tags --abbrev=0 2>/dev/null', $lastTagOutput, $exitCode);
 $lastTag = $exitCode === 0 && isset($lastTagOutput[0]) ? trim($lastTagOutput[0]) : null;
 
 $range = $lastTag !== null ? "{$lastTag}..HEAD" : 'HEAD';
-exec("git log {$range} --pretty=format:\"%s (%h)\"", $commits);
+exec("git log {$range} --no-merges --grep=\"^chore(release):\" --invert-grep --pretty=format:\"%s (%h)\"", $commits);
 
 $notes = ["## [{$tag}] - {$date}", ''];
 
