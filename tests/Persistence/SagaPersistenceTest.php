@@ -8,6 +8,7 @@ use Electron\Persistence\ConcurrencyException;
 use Electron\Persistence\EventSourcedSagaRepository;
 use Electron\Persistence\InMemorySagaRepository;
 use Electron\Persistence\PdoSagaRepository;
+use Electron\Tests\Fixtures\SecondaryStateOrderSaga;
 use Electron\Tests\Fixtures\EventSourcedOrderSaga;
 use Electron\Tests\Fixtures\OrderPlaced;
 use Electron\Tests\Fixtures\PaymentConfirmed;
@@ -66,7 +67,6 @@ final class SagaPersistenceTest extends TestCase
         $saga->handle(new OrderPlaced('order-2', 1200));
         $repository->save($saga);
 
-        // Reload bez uprzedniego acknowledgeCommand: komenda musi odtworzyć się jako właściwa klasa RequestPayment (nie __PHP_Incomplete_Class)
         $reloaded = $repository->load('order-2');
         self::assertInstanceOf(StateOrderSaga::class, $reloaded);
         self::assertFalse($reloaded->isPaid());
@@ -89,6 +89,50 @@ final class SagaPersistenceTest extends TestCase
         self::assertTrue($completed->isCompleted());
         self::assertSame([], $completed->pendingCommands());
         self::assertSame(2, $completed->version());
+    }
+
+    #[Test]
+    public function pdo_repository_migrates_legacy_schema_and_composite_primary_key(): void
+    {
+        $pdo = new PDO('sqlite::memory:');
+        $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+
+        $pdo->exec('CREATE TABLE electron_sagas (
+            saga_id VARCHAR(255) NOT NULL PRIMARY KEY,
+            saga_type VARCHAR(255) NOT NULL,
+            payload TEXT NOT NULL,
+            version INT NOT NULL,
+            completed SMALLINT NOT NULL DEFAULT 0,
+            updated_at VARCHAR(64) NOT NULL
+        )');
+
+        $legacySaga = new StateOrderSaga('legacy-1');
+        $legacySaga->incrementVersion();
+        $stmt = $pdo->prepare('INSERT INTO electron_sagas (saga_id, saga_type, payload, version, completed, updated_at) VALUES (?, ?, ?, ?, ?, ?)');
+        $stmt->execute(['legacy-1', StateOrderSaga::class, \serialize($legacySaga), 1, 0, '2026-12-22T00:00:00+00:00']);
+
+        /** @var PdoSagaRepository<StateOrderSaga> $repository */
+        $repository = new PdoSagaRepository($pdo, StateOrderSaga::class);
+        $repository->initializeSchema();
+
+        $loaded = $repository->load('legacy-1');
+        self::assertInstanceOf(StateOrderSaga::class, $loaded);
+        self::assertSame([], $loaded->pendingCommands());
+
+        $loaded->handle(new PaymentConfirmed('pay-legacy', 'legacy-1'));
+        $repository->save($loaded);
+
+        $otherSaga = new SecondaryStateOrderSaga('legacy-1');
+        /** @var PdoSagaRepository<SecondaryStateOrderSaga> $otherRepository */
+        $otherRepository = new PdoSagaRepository($pdo, SecondaryStateOrderSaga::class);
+        $otherRepository->save($otherSaga);
+
+        $reloaded = $repository->load('legacy-1');
+        self::assertInstanceOf(StateOrderSaga::class, $reloaded);
+        self::assertTrue($reloaded->isPaid());
+        self::assertCount(1, $reloaded->pendingCommands());
+        self::assertInstanceOf(ShipOrder::class, $reloaded->pendingCommands()[0]);
+        self::assertNotNull($otherRepository->load('legacy-1'));
     }
 
     #[Test]
@@ -139,7 +183,6 @@ final class SagaPersistenceTest extends TestCase
         self::assertCount(3, $eventStore->load(EventSourcedOrderSaga::class . ':order-4'));
         self::assertCount(0, $eventStore->load('order-4'));
 
-        // Reload bez acknowledgeCommand: obie oczekujące komendy muszą zostać odtworzone z outboxa
         $reloaded = $repository->load('order-4');
         self::assertInstanceOf(EventSourcedOrderSaga::class, $reloaded);
         self::assertTrue($reloaded->isPaid());
@@ -148,7 +191,6 @@ final class SagaPersistenceTest extends TestCase
         self::assertInstanceOf(RequestPayment::class, $reloaded->pendingCommands()[0]);
         self::assertInstanceOf(ShipOrder::class, $reloaded->pendingCommands()[1]);
 
-        // Częściowe potwierdzenie i ponowny zapis
         $reloaded->acknowledgeCommand(1);
         $repository->save($reloaded);
 
@@ -166,45 +208,5 @@ final class SagaPersistenceTest extends TestCase
         self::assertTrue($finished->isShipped());
         self::assertTrue($finished->isCompleted());
         self::assertSame([], $finished->pendingCommands());
-    }
-
-    #[Test]
-    public function pdo_repository_migrates_legacy_schema_without_outbox_column(): void
-    {
-        $pdo = new PDO('sqlite::memory:');
-        $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-
-        // Stary schemat tabeli bez kolumny outbox_payload
-        $pdo->exec('CREATE TABLE electron_sagas (
-            saga_type VARCHAR(255) NOT NULL,
-            saga_id VARCHAR(255) NOT NULL,
-            payload TEXT NOT NULL,
-            version INT NOT NULL,
-            completed SMALLINT NOT NULL DEFAULT 0,
-            updated_at VARCHAR(64) NOT NULL,
-            PRIMARY KEY (saga_type, saga_id)
-        )');
-
-        $legacySaga = new StateOrderSaga('legacy-1');
-        $legacySaga->incrementVersion();
-        $stmt = $pdo->prepare('INSERT INTO electron_sagas (saga_type, saga_id, payload, version, completed, updated_at) VALUES (?, ?, ?, ?, ?, ?)');
-        $stmt->execute([StateOrderSaga::class, 'legacy-1', \serialize($legacySaga), 1, 0, '2026-12-22T00:00:00+00:00']);
-
-        /** @var PdoSagaRepository<StateOrderSaga> $repository */
-        $repository = new PdoSagaRepository($pdo, StateOrderSaga::class);
-        $repository->initializeSchema();
-
-        $loaded = $repository->load('legacy-1');
-        self::assertInstanceOf(StateOrderSaga::class, $loaded);
-        self::assertSame([], $loaded->pendingCommands());
-
-        $loaded->handle(new PaymentConfirmed('pay-legacy', 'legacy-1'));
-        $repository->save($loaded);
-
-        $reloaded = $repository->load('legacy-1');
-        self::assertInstanceOf(StateOrderSaga::class, $reloaded);
-        self::assertTrue($reloaded->isPaid());
-        self::assertCount(1, $reloaded->pendingCommands());
-        self::assertInstanceOf(ShipOrder::class, $reloaded->pendingCommands()[0]);
     }
 }

@@ -46,7 +46,7 @@ final readonly class PdoSagaRepository implements SagaRepository
         );
 
         $this->pdo->exec($sql);
-        $this->migrateOutboxColumnIfMissing();
+        $this->migrateLegacySchemaIfNeeded();
     }
 
     /**
@@ -153,19 +153,72 @@ final readonly class PdoSagaRepository implements SagaRepository
         $saga->incrementVersion();
     }
 
-    private function migrateOutboxColumnIfMissing(): void
+    private function migrateLegacySchemaIfNeeded(): void
     {
-        if ($this->hasOutboxColumn()) {
+        if (!$this->needsLegacyMigration()) {
             return;
         }
 
+        $driver = $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+        $hasOutbox = $this->hasColumn('outbox_payload');
+        $outboxSelect = $hasOutbox ? 'outbox_payload' : "'[]'";
+
+        if ($driver === 'sqlite') {
+            $tempTable = $this->tableName . '_new';
+
+            $this->pdo->exec(\sprintf('DROP TABLE IF EXISTS %s', $tempTable));
+            $this->pdo->exec(\sprintf(
+                'CREATE TABLE %s (
+                    saga_type VARCHAR(255) NOT NULL,
+                    saga_id VARCHAR(255) NOT NULL,
+                    payload TEXT NOT NULL,
+                    outbox_payload TEXT NOT NULL,
+                    version INT NOT NULL,
+                    completed SMALLINT NOT NULL DEFAULT 0,
+                    updated_at VARCHAR(64) NOT NULL,
+                    PRIMARY KEY (saga_type, saga_id)
+                )',
+                $tempTable,
+            ));
+
+            $this->pdo->exec(\sprintf(
+                'INSERT INTO %s (saga_type, saga_id, payload, outbox_payload, version, completed, updated_at)
+                 SELECT saga_type, saga_id, payload, %s, version, completed, updated_at FROM %s',
+                $tempTable,
+                $outboxSelect,
+                $this->tableName,
+            ));
+
+            $this->pdo->exec(\sprintf('DROP TABLE %s', $this->tableName));
+            $this->pdo->exec(\sprintf('ALTER TABLE %s RENAME TO %s', $tempTable, $this->tableName));
+
+            return;
+        }
+
+        if (!$hasOutbox) {
+            $this->pdo->exec(\sprintf(
+                "ALTER TABLE %s ADD COLUMN outbox_payload TEXT NOT NULL DEFAULT '[]'",
+                $this->tableName,
+            ));
+        }
+
+        $this->pdo->exec(\sprintf('ALTER TABLE %s DROP PRIMARY KEY', $this->tableName));
         $this->pdo->exec(\sprintf(
-            "ALTER TABLE %s ADD COLUMN outbox_payload TEXT NOT NULL DEFAULT '[]'",
+            'ALTER TABLE %s ADD PRIMARY KEY (saga_type, saga_id)',
             $this->tableName,
         ));
     }
 
-    private function hasOutboxColumn(): bool
+    private function needsLegacyMigration(): bool
+    {
+        if (!$this->hasColumn('outbox_payload')) {
+            return true;
+        }
+
+        return !$this->hasCompositePrimaryKey();
+    }
+
+    private function hasColumn(string $columnName): bool
     {
         $driver = $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
 
@@ -178,7 +231,7 @@ final readonly class PdoSagaRepository implements SagaRepository
             /** @var list<array{name: string}> $columns */
             $columns = $statement->fetchAll(PDO::FETCH_ASSOC);
             foreach ($columns as $column) {
-                if ($column['name'] === 'outbox_payload') {
+                if ($column['name'] === $columnName) {
                     return true;
                 }
             }
@@ -191,10 +244,41 @@ final readonly class PdoSagaRepository implements SagaRepository
         );
         $statement->execute([
             'table_name' => $this->tableName,
-            'column_name' => 'outbox_payload',
+            'column_name' => $columnName,
         ]);
 
         return $statement->fetchColumn() !== false;
+    }
+
+    private function hasCompositePrimaryKey(): bool
+    {
+        $driver = $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+
+        if ($driver === 'sqlite') {
+            $statement = $this->pdo->query(\sprintf('PRAGMA table_info(%s)', $this->tableName));
+            if ($statement === false) {
+                return false;
+            }
+
+            /** @var list<array{name: string, pk: int|string}> $columns */
+            $columns = $statement->fetchAll(PDO::FETCH_ASSOC);
+            $pkColumns = [];
+            foreach ($columns as $column) {
+                if ((int) $column['pk'] > 0) {
+                    $pkColumns[] = $column['name'];
+                }
+            }
+
+            return \in_array('saga_type', $pkColumns, true) && \in_array('saga_id', $pkColumns, true);
+        }
+
+        $statement = $this->pdo->prepare(
+            "SELECT COUNT(*) FROM information_schema.key_column_usage
+             WHERE table_name = :table_name AND constraint_name LIKE '%pkey%'",
+        );
+        $statement->execute(['table_name' => $this->tableName]);
+
+        return (int) $statement->fetchColumn() >= 2;
     }
 
     /**
