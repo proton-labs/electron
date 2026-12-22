@@ -51,8 +51,10 @@ file_put_contents($changelogFile, $updated);
 passthru('git add CHANGELOG.md', $addCode);
 passthru(sprintf('git commit -m %s', escapeshellarg("chore(release): {$tag}")), $commitCode);
 passthru(sprintf('git tag -a %s -m %s', escapeshellarg($tag), escapeshellarg("Release {$tag}")), $tagCode);
+passthru('git push', $pushCode);
+passthru(sprintf('git push origin %s', escapeshellarg($tag)), $pushTagCode);
 
-if ($addCode !== 0 || $commitCode !== 0 || $tagCode !== 0) {
+if ($addCode !== 0 || $commitCode !== 0 || $tagCode !== 0 || $pushCode !== 0 || $pushTagCode !== 0) {
     fwrite(STDERR, "Release failed during git operations.\n");
     exit(1);
 }
