@@ -209,4 +209,30 @@ final class SagaPersistenceTest extends TestCase
         self::assertTrue($finished->isCompleted());
         self::assertSame([], $finished->pendingCommands());
     }
+
+    #[Test]
+    public function event_sourced_repository_enforces_optimistic_concurrency_on_stale_saga(): void
+    {
+        $eventStore = new InMemoryEventStore();
+
+        /** @var EventSourcedSagaRepository<EventSourcedOrderSaga> $repository */
+        $repository = new EventSourcedSagaRepository($eventStore, EventSourcedOrderSaga::class);
+
+        $saga = new EventSourcedOrderSaga('order-es-occ');
+        $saga->handle(new OrderPlaced('order-es-occ', 1000));
+        $repository->save($saga);
+
+        $copy1 = $repository->load('order-es-occ');
+        $copy2 = $repository->load('order-es-occ');
+        self::assertNotNull($copy1);
+        self::assertNotNull($copy2);
+
+        $copy1->handle(new PaymentConfirmed('pay-1', 'order-es-occ'));
+        $repository->save($copy1);
+
+        $copy2->handle(new PaymentConfirmed('pay-2', 'order-es-occ'));
+
+        $this->expectException(ConcurrencyException::class);
+        $repository->save($copy2);
+    }
 }

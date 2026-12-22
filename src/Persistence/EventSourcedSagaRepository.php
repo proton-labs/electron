@@ -58,6 +58,7 @@ final readonly class EventSourcedSagaRepository implements SagaRepository
 
         $saga = ($this->sagaClass)::reconstituteFromHistory($sagaId, $domainEvents);
         $saga->restorePendingCommands($latestOutboxCommands);
+        $saga->syncStreamState(\count($streamEvents) - 1);
 
         return $saga;
     }
@@ -76,35 +77,28 @@ final readonly class EventSourcedSagaRepository implements SagaRepository
             ));
         }
 
-        $streamId = $this->streamId($saga->sagaId());
-        $existingStream = $this->eventStore->load($streamId);
-        $currentStreamPlayhead = \count($existingStream) - 1;
-
-        /** @var list<Command> $persistedOutbox */
-        $persistedOutbox = [];
-        foreach ($existingStream as $event) {
-            if ($event instanceof OutboxSnapshotRecorded) {
-                $persistedOutbox = $event->commands;
-            }
-        }
-
         $uncommittedEvents = $saga->pullEvents();
-        $currentPendingCommands = $saga->pendingCommands();
-        $outboxChanged = $persistedOutbox !== $currentPendingCommands;
+        $outboxChanged = $saga->hasPendingOutboxChanges();
 
         if ($uncommittedEvents === [] && !$outboxChanged) {
             return;
         }
 
+        $streamId = $this->streamId($saga->sagaId());
+        $expectedStreamPlayhead = $saga->streamPlayhead() - \count($uncommittedEvents);
+
         /** @var list<DomainEvent> $eventsToAppend */
         $eventsToAppend = $uncommittedEvents;
+        $newStreamPlayhead = $saga->streamPlayhead();
 
         if ($outboxChanged) {
-            $eventsToAppend[] = new OutboxSnapshotRecorded($streamId, $currentPendingCommands);
+            $eventsToAppend[] = new OutboxSnapshotRecorded($streamId, $saga->pendingCommands());
+            $newStreamPlayhead++;
         }
 
         try {
-            $this->eventStore->append($streamId, $eventsToAppend, $currentStreamPlayhead);
+            $this->eventStore->append($streamId, $eventsToAppend, $expectedStreamPlayhead);
+            $saga->syncStreamState($newStreamPlayhead);
         } catch (NeutronConcurrencyException $e) {
             if ($uncommittedEvents !== []) {
                 $saga->restoreEvents($uncommittedEvents);

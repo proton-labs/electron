@@ -4,19 +4,40 @@ declare(strict_types=1);
 
 namespace Electron\Saga;
 
+use Proton\Command\Command;
 use Proton\Event\DomainEvent;
 use \ReflectionClass;
 
 abstract class AbstractEventSourcedSaga extends AbstractSaga
 {
     private int $playhead = -1;
+    private int $streamPlayhead = -1;
 
     /** @var list<DomainEvent> */
     private array $uncommittedEvents = [];
 
+    /** @var list<Command> */
+    private array $persistedOutboxCommands = [];
+
     public function playhead(): int
     {
         return $this->playhead;
+    }
+
+    public function streamPlayhead(): int
+    {
+        return $this->streamPlayhead;
+    }
+
+    public function syncStreamState(int $streamPlayhead): void
+    {
+        $this->streamPlayhead = $streamPlayhead;
+        $this->persistedOutboxCommands = $this->pendingCommands();
+    }
+
+    public function hasPendingOutboxChanges(): bool
+    {
+        return $this->persistedOutboxCommands !== $this->pendingCommands();
     }
 
     /**
@@ -49,6 +70,7 @@ abstract class AbstractEventSourcedSaga extends AbstractSaga
         foreach ($events as $event) {
             $saga->applyEvent($event);
             $saga->playhead++;
+            $saga->streamPlayhead++;
         }
 
         return $saga;
@@ -58,6 +80,7 @@ abstract class AbstractEventSourcedSaga extends AbstractSaga
     {
         $this->applyEvent($event);
         $this->playhead++;
+        $this->streamPlayhead++;
         $this->uncommittedEvents[] = $event;
     }
 
