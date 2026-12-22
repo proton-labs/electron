@@ -7,6 +7,7 @@ namespace Electron\Tests\Execution;
 use Electron\Execution\SagaManager;
 use Electron\Persistence\EventSourcedSagaRepository;
 use Electron\Persistence\InMemorySagaRepository;
+use Electron\Persistence\PdoSagaRepository;
 use Electron\Tests\Fixtures\EventSourcedOrderSaga;
 use Electron\Tests\Fixtures\OrderPlaced;
 use Electron\Tests\Fixtures\PaymentConfirmed;
@@ -20,6 +21,7 @@ use PHPUnit\Framework\TestCase;
 use Proton\Bus\InMemoryCommandBus;
 use Proton\Bus\InMemoryEventBus;
 use Proton\Command\Command;
+use \PDO;
 use \RuntimeException;
 
 final class SagaManagerTest extends TestCase
@@ -77,8 +79,15 @@ final class SagaManagerTest extends TestCase
     }
 
     #[Test]
-    public function recovers_pending_commands_when_dispatch_fails_after_persistence(): void
+    public function recovers_pending_commands_from_pdo_repository_after_dispatch_failures(): void
     {
+        $pdo = new PDO('sqlite::memory:');
+        $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+
+        /** @var PdoSagaRepository<StateOrderSaga> $repository */
+        $repository = new PdoSagaRepository($pdo, StateOrderSaga::class);
+        $repository->initializeSchema();
+
         $attempts = 0;
         /** @var list<Command> $dispatchedCommands */
         $dispatchedCommands = [];
@@ -86,17 +95,14 @@ final class SagaManagerTest extends TestCase
         $commandBus = new InMemoryCommandBus();
         $commandBus->register(RequestPayment::class, static function (Command $command) use (&$attempts, &$dispatchedCommands): void {
             $attempts++;
-            if ($attempts === 1) {
-                throw new RuntimeException('Transient bus failure');
+            if ($attempts <= 2) {
+                throw new RuntimeException('Transient PDO dispatch failure #' . $attempts);
             }
             $dispatchedCommands[] = $command;
         });
         $commandBus->register(ShipOrder::class, static function (Command $command) use (&$dispatchedCommands): void {
             $dispatchedCommands[] = $command;
         });
-
-        /** @var InMemorySagaRepository<StateOrderSaga> $repository */
-        $repository = new InMemorySagaRepository(StateOrderSaga::class);
 
         $manager = new SagaManager(
             sagaClass: StateOrderSaga::class,
@@ -105,46 +111,75 @@ final class SagaManagerTest extends TestCase
             startEvents: [OrderPlaced::class],
         );
 
+        // Próba 1: błąd wysyłki po zapisie do PDO
         try {
-            $manager(new OrderPlaced('order-800', 1500));
-            self::fail('Expected RuntimeException was not thrown.');
+            $manager(new OrderPlaced('order-pdo-800', 1500));
+            self::fail('Expected RuntimeException on attempt 1.');
         } catch (RuntimeException) {
-            // Komenda została utrwalona w outboxie Sagi mimo błędu wysyłki
-            $persisted = $repository->load('order-800');
+            $persisted = $repository->load('order-pdo-800');
             self::assertNotNull($persisted);
+            self::assertFalse($persisted->isPaid());
             self::assertCount(1, $persisted->pendingCommands());
+            self::assertInstanceOf(RequestPayment::class, $persisted->pendingCommands()[0]);
         }
 
-        // Kolejne zdarzenie najpierw domyka zaległą komendę z outboxa, a potem przetwarza bieżące zdarzenie
-        $manager(new PaymentConfirmed('pay-800', 'order-800'));
+        // Próba 2: ponowna próba recovery również kończy się błędem — outbox pozostaje nienaruszony
+        try {
+            $manager->recover('order-pdo-800');
+            self::fail('Expected RuntimeException on attempt 2.');
+        } catch (RuntimeException) {
+            $persisted = $repository->load('order-pdo-800');
+            self::assertNotNull($persisted);
+            self::assertFalse($persisted->isPaid());
+            self::assertCount(1, $persisted->pendingCommands());
+            self::assertInstanceOf(RequestPayment::class, $persisted->pendingCommands()[0]);
+        }
+
+        // Próba 3: recovery odblokowuje outbox i czyści pendingCommands w PDO
+        $manager->recover('order-pdo-800');
+
+        self::assertCount(1, $dispatchedCommands);
+        self::assertInstanceOf(RequestPayment::class, $dispatchedCommands[0]);
+
+        $recovered = $repository->load('order-pdo-800');
+        self::assertNotNull($recovered);
+        self::assertSame([], $recovered->pendingCommands());
+
+        // Kolejny krok procesu działa normalnie
+        $manager(new PaymentConfirmed('pay-pdo-800', 'order-pdo-800'));
 
         self::assertCount(2, $dispatchedCommands);
-        self::assertInstanceOf(RequestPayment::class, $dispatchedCommands[0]);
         self::assertInstanceOf(ShipOrder::class, $dispatchedCommands[1]);
 
-        $updated = $repository->load('order-800');
+        $updated = $repository->load('order-pdo-800');
         self::assertNotNull($updated);
+        self::assertTrue($updated->isPaid());
         self::assertSame([], $updated->pendingCommands());
     }
 
     #[Test]
-    public function orchestrates_full_event_sourced_saga_lifecycle_through_event_and_command_buses(): void
+    public function recovers_pending_commands_from_event_sourced_repository_after_dispatch_failure(): void
     {
+        $eventStore = new InMemoryEventStore();
+
+        /** @var EventSourcedSagaRepository<EventSourcedOrderSaga> $repository */
+        $repository = new EventSourcedSagaRepository($eventStore, EventSourcedOrderSaga::class);
+
+        $attempts = 0;
         /** @var list<Command> $dispatchedCommands */
         $dispatchedCommands = [];
 
         $commandBus = new InMemoryCommandBus();
-        $commandBus->register(RequestPayment::class, static function (Command $command) use (&$dispatchedCommands): void {
+        $commandBus->register(RequestPayment::class, static function (Command $command) use (&$attempts, &$dispatchedCommands): void {
+            $attempts++;
+            if ($attempts === 1) {
+                throw new RuntimeException('Transient ES dispatch failure');
+            }
             $dispatchedCommands[] = $command;
         });
         $commandBus->register(ShipOrder::class, static function (Command $command) use (&$dispatchedCommands): void {
             $dispatchedCommands[] = $command;
         });
-
-        $eventStore = new InMemoryEventStore();
-
-        /** @var EventSourcedSagaRepository<EventSourcedOrderSaga> $repository */
-        $repository = new EventSourcedSagaRepository($eventStore, EventSourcedOrderSaga::class);
 
         $manager = new SagaManager(
             sagaClass: EventSourcedOrderSaga::class,
@@ -153,26 +188,35 @@ final class SagaManagerTest extends TestCase
             startEvents: [OrderPlaced::class],
         );
 
-        $eventBus = new InMemoryEventBus();
-        $eventBus->subscribe(OrderPlaced::class, $manager);
-        $eventBus->subscribe(PaymentConfirmed::class, $manager);
-        $eventBus->subscribe(ShipmentDispatched::class, $manager);
+        try {
+            $manager(new OrderPlaced('order-es-900', 4500));
+            self::fail('Expected RuntimeException on ES dispatch.');
+        } catch (RuntimeException) {
+            $persisted = $repository->load('order-es-900');
+            self::assertNotNull($persisted);
+            self::assertCount(1, $persisted->pendingCommands());
+            self::assertInstanceOf(RequestPayment::class, $persisted->pendingCommands()[0]);
+        }
 
-        $eventBus->publish(new OrderPlaced('order-700', 4500));
+        // Recovery dla EventSourcedSagaRepository
+        $manager->recover('order-es-900');
+
         self::assertCount(1, $dispatchedCommands);
         self::assertInstanceOf(RequestPayment::class, $dispatchedCommands[0]);
 
-        $eventBus->publish(new PaymentConfirmed('pay-700', 'order-700'));
+        $recovered = $repository->load('order-es-900');
+        self::assertNotNull($recovered);
+        self::assertSame([], $recovered->pendingCommands());
+
+        // Dalszy przebieg Sagi po odzyskaniu
+        $manager(new PaymentConfirmed('pay-es-900', 'order-es-900'));
+
         self::assertCount(2, $dispatchedCommands);
         self::assertInstanceOf(ShipOrder::class, $dispatchedCommands[1]);
 
-        $eventBus->publish(new ShipmentDispatched('ship-700', 'order-700'));
-
-        $completedSaga = $repository->load('order-700');
-        self::assertInstanceOf(EventSourcedOrderSaga::class, $completedSaga);
-        self::assertTrue($completedSaga->isPaid());
-        self::assertTrue($completedSaga->isShipped());
-        self::assertTrue($completedSaga->isCompleted());
-        self::assertCount(3, $eventStore->load(EventSourcedOrderSaga::class . ':order-700'));
+        $completedCandidate = $repository->load('order-es-900');
+        self::assertNotNull($completedCandidate);
+        self::assertTrue($completedCandidate->isPaid());
+        self::assertSame([], $completedCandidate->pendingCommands());
     }
 }

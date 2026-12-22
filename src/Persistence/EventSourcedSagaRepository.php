@@ -8,6 +8,7 @@ use Electron\Saga\AbstractEventSourcedSaga;
 use Electron\Saga\Saga;
 use Neutron\EventStore\ConcurrencyException as NeutronConcurrencyException;
 use Neutron\EventStore\EventStore;
+use Proton\Command\Command;
 use \InvalidArgumentException;
 use \Throwable;
 
@@ -36,7 +37,11 @@ final readonly class EventSourcedSagaRepository implements SagaRepository
             return null;
         }
 
-        return ($this->sagaClass)::reconstituteFromHistory($sagaId, $events);
+        $saga = ($this->sagaClass)::reconstituteFromHistory($sagaId, $events);
+        $pendingCommands = $this->loadOutboxCommands($sagaId);
+        $saga->restorePendingCommands($pendingCommands);
+
+        return $saga;
     }
 
     /**
@@ -54,27 +59,66 @@ final readonly class EventSourcedSagaRepository implements SagaRepository
         }
 
         $uncommittedEvents = $saga->pullEvents();
-        if ($uncommittedEvents === []) {
+        if ($uncommittedEvents !== []) {
+            $expectedPlayhead = $saga->playhead() - \count($uncommittedEvents);
+
+            try {
+                $this->eventStore->append($this->streamId($saga->sagaId()), $uncommittedEvents, $expectedPlayhead);
+            } catch (NeutronConcurrencyException $e) {
+                $saga->restoreEvents($uncommittedEvents);
+
+                throw new ConcurrencyException($e->getMessage(), 0, $e);
+            } catch (Throwable $e) {
+                $saga->restoreEvents($uncommittedEvents);
+
+                throw $e;
+            }
+        }
+
+        $this->persistOutboxCommands($saga->sagaId(), $saga->pendingCommands());
+    }
+
+    /**
+     * @return list<Command>
+     */
+    private function loadOutboxCommands(string $sagaId): array
+    {
+        $outboxEvents = $this->eventStore->load($this->outboxStreamId($sagaId));
+        if ($outboxEvents === []) {
+            return [];
+        }
+
+        $lastEvent = $outboxEvents[\array_key_last($outboxEvents)];
+        if (!$lastEvent instanceof OutboxSnapshotRecorded) {
+            return [];
+        }
+
+        return $lastEvent->commands;
+    }
+
+    /**
+     * @param list<Command> $commands
+     */
+    private function persistOutboxCommands(string $sagaId, array $commands): void
+    {
+        $currentOutbox = $this->loadOutboxCommands($sagaId);
+        if ($currentOutbox === $commands) {
             return;
         }
 
-        $expectedPlayhead = $saga->playhead() - \count($uncommittedEvents);
-
-        try {
-            $this->eventStore->append($this->streamId($saga->sagaId()), $uncommittedEvents, $expectedPlayhead);
-        } catch (NeutronConcurrencyException $e) {
-            $saga->restoreEvents($uncommittedEvents);
-
-            throw new ConcurrencyException($e->getMessage(), 0, $e);
-        } catch (Throwable $e) {
-            $saga->restoreEvents($uncommittedEvents);
-
-            throw $e;
-        }
+        $outboxStreamId = $this->outboxStreamId($sagaId);
+        $this->eventStore->append($outboxStreamId, [
+            new OutboxSnapshotRecorded($outboxStreamId, $commands),
+        ]);
     }
 
     private function streamId(string $sagaId): string
     {
         return $this->sagaClass . ':' . $sagaId;
+    }
+
+    private function outboxStreamId(string $sagaId): string
+    {
+        return $this->sagaClass . ':outbox:' . $sagaId;
     }
 }

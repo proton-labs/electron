@@ -22,5 +22,10 @@ interface Saga
      */
     public function pendingCommands(): array;
 
+    /**
+     * @param list<Command> $commands
+     */
+    public function restorePendingCommands(array $commands): void;
+
     public function acknowledgeCommand(int $count = 1): void;
 }

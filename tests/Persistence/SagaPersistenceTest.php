@@ -11,7 +11,9 @@ use Electron\Persistence\PdoSagaRepository;
 use Electron\Tests\Fixtures\EventSourcedOrderSaga;
 use Electron\Tests\Fixtures\OrderPlaced;
 use Electron\Tests\Fixtures\PaymentConfirmed;
+use Electron\Tests\Fixtures\RequestPayment;
 use Electron\Tests\Fixtures\ShipmentDispatched;
+use Electron\Tests\Fixtures\ShipOrder;
 use Electron\Tests\Fixtures\StateOrderSaga;
 use Neutron\EventStore\InMemoryEventStore;
 use PHPUnit\Framework\Attributes\Test;
@@ -42,12 +44,16 @@ final class SagaPersistenceTest extends TestCase
 
         $loadedB->handle(new PaymentConfirmed('pay-2', 'order-1'));
 
-        $this->expectException(ConcurrencyException::class);
-        $repository->save($loadedB);
+        try {
+            $repository->save($loadedB);
+            self::fail('Expected ConcurrencyException was not thrown.');
+        } catch (ConcurrencyException) {
+            self::assertSame(1, $loadedB->version());
+        }
     }
 
     #[Test]
-    public function pdo_repository_persists_and_reloads_state_saga(): void
+    public function pdo_repository_persists_and_reloads_state_saga_with_typed_outbox_commands(): void
     {
         $pdo = new PDO('sqlite::memory:');
         $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
@@ -60,12 +66,19 @@ final class SagaPersistenceTest extends TestCase
         $saga->handle(new OrderPlaced('order-2', 1200));
         $repository->save($saga);
 
+        // Reload bez uprzedniego acknowledgeCommand: komenda musi odtworzyć się jako właściwa klasa RequestPayment (nie __PHP_Incomplete_Class)
         $reloaded = $repository->load('order-2');
         self::assertInstanceOf(StateOrderSaga::class, $reloaded);
         self::assertFalse($reloaded->isPaid());
         self::assertSame(1, $reloaded->version());
+        self::assertCount(1, $reloaded->pendingCommands());
+        self::assertInstanceOf(RequestPayment::class, $reloaded->pendingCommands()[0]);
+        self::assertSame('order-2', $reloaded->pendingCommands()[0]->orderId);
+        self::assertSame(1200, $reloaded->pendingCommands()[0]->amount);
 
+        $reloaded->acknowledgeCommand(1);
         $reloaded->handle(new PaymentConfirmed('pay-1', 'order-2'));
+        $reloaded->acknowledgeCommand(1);
         $reloaded->handle(new ShipmentDispatched('ship-1', 'order-2'));
         $repository->save($reloaded);
 
@@ -74,11 +87,12 @@ final class SagaPersistenceTest extends TestCase
         self::assertTrue($completed->isPaid());
         self::assertTrue($completed->isShipped());
         self::assertTrue($completed->isCompleted());
+        self::assertSame([], $completed->pendingCommands());
         self::assertSame(2, $completed->version());
     }
 
     #[Test]
-    public function pdo_repository_does_not_mutate_version_on_failed_write_allowing_safe_retry_rejection(): void
+    public function pdo_repository_does_not_corrupt_version_after_failed_optimistic_write(): void
     {
         $pdo = new PDO('sqlite::memory:');
         $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
@@ -90,30 +104,27 @@ final class SagaPersistenceTest extends TestCase
         $saga = new StateOrderSaga('order-3');
         $repository->save($saga);
 
-        $winner = $repository->load('order-3');
-        $stale = $repository->load('order-3');
-        self::assertNotNull($winner);
-        self::assertNotNull($stale);
+        $copy1 = $repository->load('order-3');
+        $copy2 = $repository->load('order-3');
+        self::assertNotNull($copy1);
+        self::assertNotNull($copy2);
 
-        // Zwycięzca podbija wersję do 2
-        $repository->save($winner);
-        self::assertSame(2, $winner->version());
+        $repository->save($copy1);
+        self::assertSame(2, $copy1->version());
 
-        // Pierwsza próba zapisu nieaktualnego obiektu (wersja 1) rzuca wyjątek i NIE zmienia jego wersji
         try {
-            $repository->save($stale);
+            $repository->save($copy2);
             self::fail('Expected ConcurrencyException was not thrown.');
         } catch (ConcurrencyException) {
-            self::assertSame(1, $stale->version());
+            self::assertSame(1, $copy2->version());
         }
 
-        // Ponowna próba zapisu tego samego nieaktualnego obiektu nadal musi zostać odrzucona
         $this->expectException(ConcurrencyException::class);
-        $repository->save($stale);
+        $repository->save($copy2);
     }
 
     #[Test]
-    public function event_sourced_repository_reconstitutes_saga_from_event_store_with_namespaced_stream(): void
+    public function event_sourced_repository_persists_and_reloads_pending_outbox_commands(): void
     {
         $eventStore = new InMemoryEventStore();
 
@@ -125,22 +136,35 @@ final class SagaPersistenceTest extends TestCase
         $saga->handle(new PaymentConfirmed('pay-4', 'order-4'));
         $repository->save($saga);
 
-        // Strumień w EventStore jest izolowany prefiksem klasy Sagi
         self::assertCount(2, $eventStore->load(EventSourcedOrderSaga::class . ':order-4'));
         self::assertCount(0, $eventStore->load('order-4'));
 
+        // Reload bez acknowledgeCommand: obie oczekujące komendy muszą zostać odtworzone z outboxa
         $reloaded = $repository->load('order-4');
         self::assertInstanceOf(EventSourcedOrderSaga::class, $reloaded);
         self::assertTrue($reloaded->isPaid());
         self::assertFalse($reloaded->isShipped());
-        self::assertFalse($reloaded->isCompleted());
+        self::assertCount(2, $reloaded->pendingCommands());
+        self::assertInstanceOf(RequestPayment::class, $reloaded->pendingCommands()[0]);
+        self::assertInstanceOf(ShipOrder::class, $reloaded->pendingCommands()[1]);
 
-        $reloaded->handle(new ShipmentDispatched('ship-4', 'order-4'));
+        // Częściowe potwierdzenie i ponowny zapis
+        $reloaded->acknowledgeCommand(1);
         $repository->save($reloaded);
+
+        $afterPartialAck = $repository->load('order-4');
+        self::assertInstanceOf(EventSourcedOrderSaga::class, $afterPartialAck);
+        self::assertCount(1, $afterPartialAck->pendingCommands());
+        self::assertInstanceOf(ShipOrder::class, $afterPartialAck->pendingCommands()[0]);
+
+        $afterPartialAck->acknowledgeCommand(1);
+        $afterPartialAck->handle(new ShipmentDispatched('ship-4', 'order-4'));
+        $repository->save($afterPartialAck);
 
         $finished = $repository->load('order-4');
         self::assertInstanceOf(EventSourcedOrderSaga::class, $finished);
         self::assertTrue($finished->isShipped());
         self::assertTrue($finished->isCompleted());
+        self::assertSame([], $finished->pendingCommands());
     }
 }

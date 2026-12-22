@@ -49,6 +49,14 @@ abstract class AbstractSaga implements Saga
         return $this->pendingCommands;
     }
 
+    /**
+     * @param list<Command> $commands
+     */
+    public function restorePendingCommands(array $commands): void
+    {
+        $this->pendingCommands = $commands;
+    }
+
     public function acknowledgeCommand(int $count = 1): void
     {
         if ($count <= 0) {

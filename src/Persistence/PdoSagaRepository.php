@@ -6,6 +6,7 @@ namespace Electron\Persistence;
 
 use Electron\Saga\AbstractStateSaga;
 use Electron\Saga\Saga;
+use Proton\Command\Command;
 use \DateTimeImmutable;
 use \DateTimeInterface;
 use \InvalidArgumentException;
@@ -35,6 +36,7 @@ final readonly class PdoSagaRepository implements SagaRepository
                 saga_type VARCHAR(255) NOT NULL,
                 saga_id VARCHAR(255) NOT NULL,
                 payload TEXT NOT NULL,
+                outbox_payload TEXT NOT NULL,
                 version INT NOT NULL,
                 completed SMALLINT NOT NULL DEFAULT 0,
                 updated_at VARCHAR(64) NOT NULL,
@@ -52,7 +54,7 @@ final readonly class PdoSagaRepository implements SagaRepository
     public function load(string $sagaId): ?Saga
     {
         $sql = \sprintf(
-            'SELECT payload FROM %s WHERE saga_type = :saga_type AND saga_id = :saga_id',
+            'SELECT payload, outbox_payload FROM %s WHERE saga_type = :saga_type AND saga_id = :saga_id',
             $this->tableName,
         );
 
@@ -62,7 +64,7 @@ final readonly class PdoSagaRepository implements SagaRepository
             'saga_id' => $sagaId,
         ]);
 
-        /** @var array{payload: string}|false $row */
+        /** @var array{payload: string, outbox_payload: string}|false $row */
         $row = $statement->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
             return null;
@@ -76,6 +78,9 @@ final readonly class PdoSagaRepository implements SagaRepository
                 $this->sagaClass,
             ));
         }
+
+        $commands = $this->unserializeOutbox($row['outbox_payload']);
+        $saga->restorePendingCommands($commands);
 
         return $saga;
     }
@@ -98,13 +103,17 @@ final readonly class PdoSagaRepository implements SagaRepository
         $expectedVersion = $saga->version();
         $nextVersion = $expectedVersion + 1;
 
+        $outboxPayload = $this->serializeOutbox($saga->pendingCommands());
+
         $snapshot = clone $saga;
+        $snapshot->restorePendingCommands([]);
         $snapshot->incrementVersion();
+
         $payload = \serialize($snapshot);
         $updatedAt = (new DateTimeImmutable())->format(DateTimeInterface::ATOM);
 
         if ($expectedVersion === 0) {
-            $this->insertNew($sagaId, $payload, $nextVersion, $saga->isCompleted(), $updatedAt);
+            $this->insertNew($sagaId, $payload, $outboxPayload, $nextVersion, $saga->isCompleted(), $updatedAt);
             $saga->incrementVersion();
 
             return;
@@ -113,6 +122,7 @@ final readonly class PdoSagaRepository implements SagaRepository
         $sql = \sprintf(
             'UPDATE %s
              SET payload = :payload,
+                 outbox_payload = :outbox_payload,
                  version = :next_version,
                  completed = :completed,
                  updated_at = :updated_at
@@ -125,6 +135,7 @@ final readonly class PdoSagaRepository implements SagaRepository
         $statement = $this->pdo->prepare($sql);
         $statement->execute([
             'payload' => $payload,
+            'outbox_payload' => $outboxPayload,
             'next_version' => $nextVersion,
             'completed' => $saga->isCompleted() ? 1 : 0,
             'updated_at' => $updatedAt,
@@ -141,16 +152,59 @@ final readonly class PdoSagaRepository implements SagaRepository
         $saga->incrementVersion();
     }
 
+    /**
+     * @param list<Command> $commands
+     */
+    private function serializeOutbox(array $commands): string
+    {
+        $entries = [];
+        foreach ($commands as $command) {
+            $entries[] = [
+                'class' => $command::class,
+                'data' => \serialize($command),
+            ];
+        }
+
+        return \json_encode($entries, \JSON_THROW_ON_ERROR);
+    }
+
+    /**
+     * @return list<Command>
+     */
+    private function unserializeOutbox(string $outboxPayload): array
+    {
+        /** @var list<array{class: class-string<Command>, data: string}> $entries */
+        $entries = \json_decode($outboxPayload, true, 512, \JSON_THROW_ON_ERROR);
+        $commands = [];
+
+        foreach ($entries as $entry) {
+            $commandClass = $entry['class'];
+            if (!\class_exists($commandClass) || !\is_subclass_of($commandClass, Command::class)) {
+                throw new RuntimeException(\sprintf('Invalid outbox command class "%s".', $commandClass));
+            }
+
+            $command = \unserialize($entry['data'], ['allowed_classes' => [$commandClass]]);
+            if (!$command instanceof $commandClass) {
+                throw new RuntimeException(\sprintf('Failed to unserialize outbox command "%s".', $commandClass));
+            }
+
+            $commands[] = $command;
+        }
+
+        return $commands;
+    }
+
     private function insertNew(
         string $sagaId,
         string $payload,
+        string $outboxPayload,
         int $version,
         bool $completed,
         string $updatedAt,
     ): void {
         $sql = \sprintf(
-            'INSERT INTO %s (saga_type, saga_id, payload, version, completed, updated_at)
-             VALUES (:saga_type, :saga_id, :payload, :version, :completed, :updated_at)',
+            'INSERT INTO %s (saga_type, saga_id, payload, outbox_payload, version, completed, updated_at)
+             VALUES (:saga_type, :saga_id, :payload, :outbox_payload, :version, :completed, :updated_at)',
             $this->tableName,
         );
 
@@ -160,6 +214,7 @@ final readonly class PdoSagaRepository implements SagaRepository
                 'saga_type' => $this->sagaClass,
                 'saga_id' => $sagaId,
                 'payload' => $payload,
+                'outbox_payload' => $outboxPayload,
                 'version' => $version,
                 'completed' => $completed ? 1 : 0,
                 'updated_at' => $updatedAt,
