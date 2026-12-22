@@ -136,7 +136,7 @@ final class SagaPersistenceTest extends TestCase
         $saga->handle(new PaymentConfirmed('pay-4', 'order-4'));
         $repository->save($saga);
 
-        self::assertCount(2, $eventStore->load(EventSourcedOrderSaga::class . ':order-4'));
+        self::assertCount(3, $eventStore->load(EventSourcedOrderSaga::class . ':order-4'));
         self::assertCount(0, $eventStore->load('order-4'));
 
         // Reload bez acknowledgeCommand: obie oczekujące komendy muszą zostać odtworzone z outboxa
@@ -166,5 +166,45 @@ final class SagaPersistenceTest extends TestCase
         self::assertTrue($finished->isShipped());
         self::assertTrue($finished->isCompleted());
         self::assertSame([], $finished->pendingCommands());
+    }
+
+    #[Test]
+    public function pdo_repository_migrates_legacy_schema_without_outbox_column(): void
+    {
+        $pdo = new PDO('sqlite::memory:');
+        $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+
+        // Stary schemat tabeli bez kolumny outbox_payload
+        $pdo->exec('CREATE TABLE electron_sagas (
+            saga_type VARCHAR(255) NOT NULL,
+            saga_id VARCHAR(255) NOT NULL,
+            payload TEXT NOT NULL,
+            version INT NOT NULL,
+            completed SMALLINT NOT NULL DEFAULT 0,
+            updated_at VARCHAR(64) NOT NULL,
+            PRIMARY KEY (saga_type, saga_id)
+        )');
+
+        $legacySaga = new StateOrderSaga('legacy-1');
+        $legacySaga->incrementVersion();
+        $stmt = $pdo->prepare('INSERT INTO electron_sagas (saga_type, saga_id, payload, version, completed, updated_at) VALUES (?, ?, ?, ?, ?, ?)');
+        $stmt->execute([StateOrderSaga::class, 'legacy-1', \serialize($legacySaga), 1, 0, '2026-12-22T00:00:00+00:00']);
+
+        /** @var PdoSagaRepository<StateOrderSaga> $repository */
+        $repository = new PdoSagaRepository($pdo, StateOrderSaga::class);
+        $repository->initializeSchema();
+
+        $loaded = $repository->load('legacy-1');
+        self::assertInstanceOf(StateOrderSaga::class, $loaded);
+        self::assertSame([], $loaded->pendingCommands());
+
+        $loaded->handle(new PaymentConfirmed('pay-legacy', 'legacy-1'));
+        $repository->save($loaded);
+
+        $reloaded = $repository->load('legacy-1');
+        self::assertInstanceOf(StateOrderSaga::class, $reloaded);
+        self::assertTrue($reloaded->isPaid());
+        self::assertCount(1, $reloaded->pendingCommands());
+        self::assertInstanceOf(ShipOrder::class, $reloaded->pendingCommands()[0]);
     }
 }

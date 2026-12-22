@@ -46,6 +46,7 @@ final readonly class PdoSagaRepository implements SagaRepository
         );
 
         $this->pdo->exec($sql);
+        $this->migrateOutboxColumnIfMissing();
     }
 
     /**
@@ -150,6 +151,50 @@ final readonly class PdoSagaRepository implements SagaRepository
         }
 
         $saga->incrementVersion();
+    }
+
+    private function migrateOutboxColumnIfMissing(): void
+    {
+        if ($this->hasOutboxColumn()) {
+            return;
+        }
+
+        $this->pdo->exec(\sprintf(
+            "ALTER TABLE %s ADD COLUMN outbox_payload TEXT NOT NULL DEFAULT '[]'",
+            $this->tableName,
+        ));
+    }
+
+    private function hasOutboxColumn(): bool
+    {
+        $driver = $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+
+        if ($driver === 'sqlite') {
+            $statement = $this->pdo->query(\sprintf('PRAGMA table_info(%s)', $this->tableName));
+            if ($statement === false) {
+                return false;
+            }
+
+            /** @var list<array{name: string}> $columns */
+            $columns = $statement->fetchAll(PDO::FETCH_ASSOC);
+            foreach ($columns as $column) {
+                if ($column['name'] === 'outbox_payload') {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        $statement = $this->pdo->prepare(
+            'SELECT 1 FROM information_schema.columns WHERE table_name = :table_name AND column_name = :column_name',
+        );
+        $statement->execute([
+            'table_name' => $this->tableName,
+            'column_name' => 'outbox_payload',
+        ]);
+
+        return $statement->fetchColumn() !== false;
     }
 
     /**
