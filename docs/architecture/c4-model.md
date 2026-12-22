@@ -1,67 +1,105 @@
 # C4 Architecture Model — Electron
 
-## 1. System Context Diagram (Level 1)
+This document describes the architecture of **proton-labs/electron** using the **C4 Model** (Levels 1–4).
+
+---
+
+## Level 1: System Context
+
+Shows how a consumer PHP 8.6+ application interacts with **Electron**, the **Proton** CQRS core, and **Neutron** Event Sourcing.
 
 ```mermaid
-C4Context
-    title System Context — Proton Labs Ecosystem
+flowchart TD
+    dev["<b>Application Developer</b><br/><i>[Person]</i><br/>Builds long-running business processes in PHP 8.6+"]
+    app["<b>Consumer Application</b><br/><i>[Software System]</i><br/>Domain logic, Sagas, Handlers & Infrastructure"]
+    electron["<b>proton-labs/electron</b><br/><i>[Software System]</i><br/>Reactive Saga & Process Manager engine"]
+    proton["<b>proton-labs/proton</b><br/><i>[External System]</i><br/>Zero-dependency CQRS core (EventBus, CommandBus)"]
+    neutron["<b>proton-labs/neutron</b><br/><i>[External System]</i><br/>Event Sourcing & EventStore persistence"]
 
-    Person(dev, "Application Developer", "Builds event-driven domain workflows and process managers")
-    System(app, "Host Application", "PHP 8.6+ application using CQRS and Event Sourcing")
+    dev -->|Develops| app
+    app -->|Defines Sagas using| electron
+    electron -->|Subscribes & Dispatches| proton
+    electron -->|Persists Event-Sourced Sagas| neutron
+    neutron -->|Extends| proton
 
-    System_Ext(proton, "proton-labs/proton", "Zero-dependency CQRS core (CommandBus, EventBus, DomainEvent)")
-    System_Ext(neutron, "proton-labs/neutron", "Event Sourcing, EventStore, and Snapshots")
-    System(electron, "proton-labs/electron", "Reactive Saga & Process Manager library")
+    classDef person fill:#08427b,stroke:#052e56,color:#ffffff
+    classDef system fill:#1168bd,stroke:#0b4884,color:#ffffff
+    classDef ext fill:#666666,stroke:#444444,color:#ffffff
 
-    Rel(dev, app, "Implements Sagas and Domain Events")
-    Rel(app, proton, "Dispatches Commands & Publishes Events")
-    Rel(app, neutron, "Persists Event-Sourced Aggregates")
-    Rel(electron, proton, "Subscribes to DomainEvents & Dispatches Commands")
-    Rel(electron, neutron, "Persists Event-Sourced Sagas via EventStore")
+    class dev person
+    class app,electron system
+    class proton,neutron ext
 ```
 
-## 2. Container Diagram (Level 2)
+---
+
+## Level 2: Ecosystem & Package Containers
+
+Shows the boundary between the Electron runtime library, underlying Proton/Neutron packages, storage engines, and the CI pipeline.
 
 ```mermaid
-C4Container
-    title Container Diagram — Electron Runtime
+flowchart TD
+    electron_pkg["<b>Electron Runtime Library</b><br/><i>[Container: PHP 8.6+]</i><br/>src/ — Sagas, Correlation Routing, Repositories & SagaManager"]
+    proton_pkg["<b>Proton CQRS Core</b><br/><i>[Container: PHP 8.6+]</i><br/>DomainEvent, Command, EventBus & CommandBus"]
+    neutron_pkg["<b>Neutron Event Store</b><br/><i>[Container: PHP 8.6+]</i><br/>EventStore & ConcurrencyException"]
+    sql_db["<b>Relational Database</b><br/><i>[Container: SQLite / PostgreSQL]</i><br/>Stores serialized State-Based Sagas with version column"]
+    ci["<b>Quality & Release Pipeline</b><br/><i>[Container: Docker / GitHub Actions]</i><br/>PHPStan (max), Deptrac 4.7, PHPUnit 12 & tag releases"]
 
-    Container_Boundary(electron_pkg, "proton-labs/electron") {
-        Container(execution, "Execution Layer", "PHP 8.6", "SagaManager orchestrating incoming events and outgoing commands")
-        Container(routing, "Routing Layer", "PHP 8.6", "Attribute-based #[CorrelateBy] CorrelationResolver")
-        Container(saga_core, "Saga Domain Layer", "PHP 8.6", "Saga contract, AbstractSaga, State & Event-Sourced base classes")
-        Container(persistence, "Persistence Layer", "PHP 8.6", "SagaRepository implementations (InMemory, PDO, EventSourced)")
-    }
+    electron_pkg -->|Subscribes & Dispatches| proton_pkg
+    electron_pkg -->|Appends & Loads streams| neutron_pkg
+    electron_pkg -->|Persists state via PDO| sql_db
+    ci -->|Validates| electron_pkg
 
-    ContainerDb(sql_db, "Relational Database", "SQLite / PostgreSQL", "Stores serialized State-Based Sagas with version column")
-    ContainerDb(event_store, "Neutron EventStore", "InMemory / PDO", "Stores append-only event streams for Event-Sourced Sagas")
+    classDef container fill:#438dd5,stroke:#2e6295,color:#ffffff
+    classDef db fill:#2f6690,stroke:#1d4361,color:#ffffff
 
-    Rel(execution, routing, "Resolves sagaId from DomainEvent")
-    Rel(execution, persistence, "Loads and saves Saga instances")
-    Rel(execution, saga_core, "Invokes handle() and pullCommands()")
-    Rel(persistence, saga_core, "Hydrates and persists")
-    Rel(persistence, sql_db, "Reads/Writes state via PDO")
-    Rel(persistence, event_store, "Appends/Loads saga events")
+    class electron_pkg,proton_pkg,neutron_pkg,ci container
+    class sql_db db
 ```
 
-## 3. Component Diagram (Level 3)
+---
+
+## Level 3: Component Diagram (Internal Layers)
+
+Maps directly to the 4 internal architectural layers inside `src/` enforced by **`deptrac.yaml`**.
 
 ```mermaid
-C4Component
-    title Component Diagram — Electron Layers
+flowchart TD
+    subgraph electron_src ["Electron Core (src/) — Deptrac Enforced Layers"]
+        direction TB
 
-    Component(saga_manager, "SagaManager", "Execution", "Invokable EventBus listener managing process lifecycle")
-    Component(corr_resolver, "CorrelationResolver", "Routing", "Inspects #[CorrelateBy] on properties, methods, or classes")
-    Component(saga_iface, "Saga / AbstractSaga", "Saga", "Dispatches events to on<Event>() and buffers Commands")
-    Component(state_saga, "AbstractStateSaga", "Saga", "Tracks optimistic locking version")
-    Component(es_saga, "AbstractEventSourcedSaga", "Saga", "Records and replays internal saga events via apply<Event>()")
-    Component(pdo_repo, "PdoSagaRepository", "Persistence", "Persists serialized state with optimistic concurrency check")
-    Component(es_repo, "EventSourcedSagaRepository", "Persistence", "Adapts Neutron EventStore to SagaRepository")
+        subgraph exec_layer ["Orchestration & Entry Point"]
+            direction TB
+            execution["<b>Execution Layer</b><br/><i>[Electron\Execution]</i><br/>SagaManager"]
+        end
 
-    Rel(saga_manager, corr_resolver, "1. resolve(event)")
-    Rel(saga_manager, pdo_repo, "2a. load / save")
-    Rel(saga_manager, es_repo, "2b. load / save")
-    Rel(saga_manager, saga_iface, "3. handle(event) & pullCommands()")
-    Rel(state_saga, saga_iface, "extends")
-    Rel(es_saga, saga_iface, "extends")
+        subgraph mid_layers ["Routing & Persistence"]
+            direction LR
+            routing["<b>Routing Layer</b><br/><i>[Electron\Routing]</i><br/>#[CorrelateBy], CorrelationResolver"]
+            persistence["<b>Persistence Layer</b><br/><i>[Electron\Persistence]</i><br/>SagaRepository, ConcurrencyException,<br/>InMemorySagaRepository, PdoSagaRepository,<br/>EventSourcedSagaRepository"]
+        end
+
+        subgraph core_layer ["Process Domain Core"]
+            direction TB
+            saga["<b>Saga Layer</b><br/><i>[Electron\Saga]</i><br/>Saga, AbstractSaga,<br/>AbstractStateSaga, AbstractEventSourcedSaga"]
+        end
+
+        execution -->|Resolves sagaId via| routing
+        execution -->|Loads & Saves via| persistence
+        execution -->|Drives lifecycle of| saga
+
+        persistence -->|Hydrates & Persists| saga
+    end
+
+    classDef component fill:#85bbf0,stroke:#5d82a8,color:#000000
+    class execution,routing,persistence,saga component
 ```
+
+---
+
+## Level 4: Code (Key Abstractions)
+
+Detailed class-level contracts are documented in:
+- [`README.md`](../../README.md) — Quick Start & usage examples
+- [`docs/adr/`](../adr/README.md) — Architecture Decision Records
+- [`deptrac.yaml`](../../deptrac.yaml) — Machine-verified dependency rules
