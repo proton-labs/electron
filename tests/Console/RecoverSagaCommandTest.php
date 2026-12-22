@@ -117,6 +117,6 @@ final class RecoverSagaCommandTest extends TestCase
         ]);
 
         self::assertSame(Command::FAILURE, $exitCode);
-        self::assertStringContainsString('Broker still down', $tester->getDisplay());
+        self::assertStringContainsString('Broker still down', (string) preg_replace('/\s+/', ' ', $tester->getDisplay()));
     }
 }
