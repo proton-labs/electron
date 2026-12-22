@@ -60,17 +60,50 @@ final readonly class SagaManager
             $saga = new ($this->sagaClass)($sagaId);
         }
 
-        if ($saga->isCompleted()) {
+        if ($saga->isCompleted() && $saga->pendingCommands() === []) {
             return;
         }
 
-        $saga->handle($event);
-        $commands = $saga->pullCommands();
+        if (!$saga->isCompleted()) {
+            $saga->handle($event);
+            $this->repository->save($saga);
+        }
 
-        $this->repository->save($saga);
+        $this->flushPendingCommands($saga);
+    }
 
-        foreach ($commands as $command) {
-            $this->commandBus->dispatch($command);
+    public function recover(string $sagaId): void
+    {
+        $saga = $this->repository->load($sagaId);
+        if ($saga === null) {
+            return;
+        }
+
+        $this->flushPendingCommands($saga);
+    }
+
+    /**
+     * @param T $saga
+     */
+    private function flushPendingCommands(Saga $saga): void
+    {
+        $pending = $saga->pendingCommands();
+        if ($pending === []) {
+            return;
+        }
+
+        $dispatchedCount = 0;
+
+        try {
+            foreach ($pending as $command) {
+                $this->commandBus->dispatch($command);
+                $dispatchedCount++;
+            }
+        } finally {
+            if ($dispatchedCount > 0) {
+                $saga->acknowledgeCommand($dispatchedCount);
+                $this->repository->save($saga);
+            }
         }
     }
 

@@ -44,12 +44,18 @@ abstract class AbstractSaga implements Saga
     /**
      * @return list<Command>
      */
-    public function pullCommands(): array
+    public function pendingCommands(): array
     {
-        $commands = $this->pendingCommands;
-        $this->pendingCommands = [];
+        return $this->pendingCommands;
+    }
 
-        return $commands;
+    public function acknowledgeCommand(int $count = 1): void
+    {
+        if ($count <= 0) {
+            return;
+        }
+
+        $this->pendingCommands = \array_slice($this->pendingCommands, $count);
     }
 
     protected function dispatch(Command $command): void

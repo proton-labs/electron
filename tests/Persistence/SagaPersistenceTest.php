@@ -24,7 +24,7 @@ final class SagaPersistenceTest extends TestCase
     public function in_memory_repository_persists_state_and_enforces_optimistic_concurrency(): void
     {
         /** @var InMemorySagaRepository<StateOrderSaga> $repository */
-        $repository = new InMemorySagaRepository();
+        $repository = new InMemorySagaRepository(StateOrderSaga::class);
 
         $saga = new StateOrderSaga('order-1');
         $saga->handle(new OrderPlaced('order-1', 500));
@@ -78,7 +78,7 @@ final class SagaPersistenceTest extends TestCase
     }
 
     #[Test]
-    public function pdo_repository_throws_concurrency_exception_on_stale_version(): void
+    public function pdo_repository_does_not_mutate_version_on_failed_write_allowing_safe_retry_rejection(): void
     {
         $pdo = new PDO('sqlite::memory:');
         $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
@@ -90,19 +90,30 @@ final class SagaPersistenceTest extends TestCase
         $saga = new StateOrderSaga('order-3');
         $repository->save($saga);
 
-        $copy1 = $repository->load('order-3');
-        $copy2 = $repository->load('order-3');
-        self::assertNotNull($copy1);
-        self::assertNotNull($copy2);
+        $winner = $repository->load('order-3');
+        $stale = $repository->load('order-3');
+        self::assertNotNull($winner);
+        self::assertNotNull($stale);
 
-        $repository->save($copy1);
+        // Zwycięzca podbija wersję do 2
+        $repository->save($winner);
+        self::assertSame(2, $winner->version());
 
+        // Pierwsza próba zapisu nieaktualnego obiektu (wersja 1) rzuca wyjątek i NIE zmienia jego wersji
+        try {
+            $repository->save($stale);
+            self::fail('Expected ConcurrencyException was not thrown.');
+        } catch (ConcurrencyException) {
+            self::assertSame(1, $stale->version());
+        }
+
+        // Ponowna próba zapisu tego samego nieaktualnego obiektu nadal musi zostać odrzucona
         $this->expectException(ConcurrencyException::class);
-        $repository->save($copy2);
+        $repository->save($stale);
     }
 
     #[Test]
-    public function event_sourced_repository_reconstitutes_saga_from_event_store(): void
+    public function event_sourced_repository_reconstitutes_saga_from_event_store_with_namespaced_stream(): void
     {
         $eventStore = new InMemoryEventStore();
 
@@ -113,6 +124,10 @@ final class SagaPersistenceTest extends TestCase
         $saga->handle(new OrderPlaced('order-4', 990));
         $saga->handle(new PaymentConfirmed('pay-4', 'order-4'));
         $repository->save($saga);
+
+        // Strumień w EventStore jest izolowany prefiksem klasy Sagi
+        self::assertCount(2, $eventStore->load(EventSourcedOrderSaga::class . ':order-4'));
+        self::assertCount(0, $eventStore->load('order-4'));
 
         $reloaded = $repository->load('order-4');
         self::assertInstanceOf(EventSourcedOrderSaga::class, $reloaded);

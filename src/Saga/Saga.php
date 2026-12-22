@@ -20,5 +20,7 @@ interface Saga
     /**
      * @return list<Command>
      */
-    public function pullCommands(): array;
+    public function pendingCommands(): array;
+
+    public function acknowledgeCommand(int $count = 1): void;
 }

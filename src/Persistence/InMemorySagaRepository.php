@@ -6,6 +6,7 @@ namespace Electron\Persistence;
 
 use Electron\Saga\AbstractStateSaga;
 use Electron\Saga\Saga;
+use \InvalidArgumentException;
 
 /**
  * @template T of AbstractStateSaga
@@ -17,15 +18,23 @@ final class InMemorySagaRepository implements SagaRepository
     private array $sagas = [];
 
     /**
+     * @param class-string<T> $sagaClass
+     */
+    public function __construct(
+        private readonly string $sagaClass,
+    ) {}
+
+    /**
      * @return T|null
      */
     public function load(string $sagaId): ?Saga
     {
-        if (!isset($this->sagas[$sagaId])) {
+        $key = $this->storageKey($sagaId);
+        if (!isset($this->sagas[$key])) {
             return null;
         }
 
-        return clone $this->sagas[$sagaId];
+        return clone $this->sagas[$key];
     }
 
     /**
@@ -33,11 +42,21 @@ final class InMemorySagaRepository implements SagaRepository
      */
     public function save(Saga $saga): void
     {
+        if (!$saga instanceof $this->sagaClass) {
+            throw new InvalidArgumentException(\sprintf(
+                '%s expects an instance of %s, %s given.',
+                self::class,
+                $this->sagaClass,
+                $saga::class,
+            ));
+        }
+
         $sagaId = $saga->sagaId();
+        $key = $this->storageKey($sagaId);
         $expectedVersion = $saga->version();
 
-        if (isset($this->sagas[$sagaId])) {
-            $currentVersion = $this->sagas[$sagaId]->version();
+        if (isset($this->sagas[$key])) {
+            $currentVersion = $this->sagas[$key]->version();
             if ($currentVersion !== $expectedVersion) {
                 throw ConcurrencyException::versionMismatch($sagaId, $expectedVersion, $currentVersion);
             }
@@ -46,6 +65,11 @@ final class InMemorySagaRepository implements SagaRepository
         }
 
         $saga->incrementVersion();
-        $this->sagas[$sagaId] = clone $saga;
+        $this->sagas[$key] = clone $saga;
+    }
+
+    private function storageKey(string $sagaId): string
+    {
+        return $this->sagaClass . ':' . $sagaId;
     }
 }

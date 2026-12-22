@@ -30,7 +30,7 @@ final readonly class EventSourcedSagaRepository implements SagaRepository
      */
     public function load(string $sagaId): ?Saga
     {
-        $events = $this->eventStore->load($sagaId);
+        $events = $this->eventStore->load($this->streamId($sagaId));
 
         if ($events === []) {
             return null;
@@ -61,7 +61,7 @@ final readonly class EventSourcedSagaRepository implements SagaRepository
         $expectedPlayhead = $saga->playhead() - \count($uncommittedEvents);
 
         try {
-            $this->eventStore->append($saga->sagaId(), $uncommittedEvents, $expectedPlayhead);
+            $this->eventStore->append($this->streamId($saga->sagaId()), $uncommittedEvents, $expectedPlayhead);
         } catch (NeutronConcurrencyException $e) {
             $saga->restoreEvents($uncommittedEvents);
 
@@ -71,5 +71,10 @@ final readonly class EventSourcedSagaRepository implements SagaRepository
 
             throw $e;
         }
+    }
+
+    private function streamId(string $sagaId): string
+    {
+        return $this->sagaClass . ':' . $sagaId;
     }
 }

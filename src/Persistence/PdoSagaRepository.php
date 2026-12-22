@@ -6,6 +6,8 @@ namespace Electron\Persistence;
 
 use Electron\Saga\AbstractStateSaga;
 use Electron\Saga\Saga;
+use \DateTimeImmutable;
+use \DateTimeInterface;
 use \InvalidArgumentException;
 use \PDO;
 use \PDOException;
@@ -28,14 +30,15 @@ final readonly class PdoSagaRepository implements SagaRepository
 
     public function initializeSchema(): void
     {
-        $sql = sprintf(
+        $sql = \sprintf(
             'CREATE TABLE IF NOT EXISTS %s (
-                saga_id VARCHAR(255) NOT NULL PRIMARY KEY,
                 saga_type VARCHAR(255) NOT NULL,
+                saga_id VARCHAR(255) NOT NULL,
                 payload TEXT NOT NULL,
                 version INT NOT NULL,
                 completed SMALLINT NOT NULL DEFAULT 0,
-                updated_at VARCHAR(64) NOT NULL
+                updated_at VARCHAR(64) NOT NULL,
+                PRIMARY KEY (saga_type, saga_id)
             )',
             $this->tableName,
         );
@@ -48,15 +51,15 @@ final readonly class PdoSagaRepository implements SagaRepository
      */
     public function load(string $sagaId): ?Saga
     {
-        $sql = sprintf(
-            'SELECT payload FROM %s WHERE saga_id = :saga_id AND saga_type = :saga_type',
+        $sql = \sprintf(
+            'SELECT payload FROM %s WHERE saga_type = :saga_type AND saga_id = :saga_id',
             $this->tableName,
         );
 
         $statement = $this->pdo->prepare($sql);
         $statement->execute([
-            'saga_id' => $sagaId,
             'saga_type' => $this->sagaClass,
+            'saga_id' => $sagaId,
         ]);
 
         /** @var array{payload: string}|false $row */
@@ -67,7 +70,7 @@ final readonly class PdoSagaRepository implements SagaRepository
 
         $saga = \unserialize($row['payload'], ['allowed_classes' => [$this->sagaClass]]);
         if (!$saga instanceof $this->sagaClass) {
-            throw new RuntimeException(sprintf(
+            throw new RuntimeException(\sprintf(
                 'Failed to unserialize saga "%s" into instance of %s.',
                 $sagaId,
                 $this->sagaClass,
@@ -83,7 +86,7 @@ final readonly class PdoSagaRepository implements SagaRepository
     public function save(Saga $saga): void
     {
         if (!$saga instanceof $this->sagaClass) {
-            throw new InvalidArgumentException(sprintf(
+            throw new InvalidArgumentException(\sprintf(
                 '%s expects an instance of %s, %s given.',
                 self::class,
                 $this->sagaClass,
@@ -95,24 +98,26 @@ final readonly class PdoSagaRepository implements SagaRepository
         $expectedVersion = $saga->version();
         $nextVersion = $expectedVersion + 1;
 
-        $saga->incrementVersion();
-        $payload = \serialize($saga);
-        $updatedAt = (new \DateTimeImmutable())->format(\DateTimeInterface::ATOM);
+        $snapshot = clone $saga;
+        $snapshot->incrementVersion();
+        $payload = \serialize($snapshot);
+        $updatedAt = (new DateTimeImmutable())->format(DateTimeInterface::ATOM);
 
         if ($expectedVersion === 0) {
             $this->insertNew($sagaId, $payload, $nextVersion, $saga->isCompleted(), $updatedAt);
+            $saga->incrementVersion();
 
             return;
         }
 
-        $sql = sprintf(
+        $sql = \sprintf(
             'UPDATE %s
              SET payload = :payload,
                  version = :next_version,
                  completed = :completed,
                  updated_at = :updated_at
-             WHERE saga_id = :saga_id
-               AND saga_type = :saga_type
+             WHERE saga_type = :saga_type
+               AND saga_id = :saga_id
                AND version = :expected_version',
             $this->tableName,
         );
@@ -123,8 +128,8 @@ final readonly class PdoSagaRepository implements SagaRepository
             'next_version' => $nextVersion,
             'completed' => $saga->isCompleted() ? 1 : 0,
             'updated_at' => $updatedAt,
-            'saga_id' => $sagaId,
             'saga_type' => $this->sagaClass,
+            'saga_id' => $sagaId,
             'expected_version' => $expectedVersion,
         ]);
 
@@ -132,6 +137,8 @@ final readonly class PdoSagaRepository implements SagaRepository
             $actualVersion = $this->fetchCurrentVersion($sagaId);
             throw ConcurrencyException::versionMismatch($sagaId, $expectedVersion, $actualVersion);
         }
+
+        $saga->incrementVersion();
     }
 
     private function insertNew(
@@ -141,17 +148,17 @@ final readonly class PdoSagaRepository implements SagaRepository
         bool $completed,
         string $updatedAt,
     ): void {
-        $sql = sprintf(
-            'INSERT INTO %s (saga_id, saga_type, payload, version, completed, updated_at)
-             VALUES (:saga_id, :saga_type, :payload, :version, :completed, :updated_at)',
+        $sql = \sprintf(
+            'INSERT INTO %s (saga_type, saga_id, payload, version, completed, updated_at)
+             VALUES (:saga_type, :saga_id, :payload, :version, :completed, :updated_at)',
             $this->tableName,
         );
 
         try {
             $statement = $this->pdo->prepare($sql);
             $statement->execute([
-                'saga_id' => $sagaId,
                 'saga_type' => $this->sagaClass,
+                'saga_id' => $sagaId,
                 'payload' => $payload,
                 'version' => $version,
                 'completed' => $completed ? 1 : 0,
@@ -169,13 +176,16 @@ final readonly class PdoSagaRepository implements SagaRepository
 
     private function fetchCurrentVersion(string $sagaId): int
     {
-        $sql = sprintf(
-            'SELECT version FROM %s WHERE saga_id = :saga_id',
+        $sql = \sprintf(
+            'SELECT version FROM %s WHERE saga_type = :saga_type AND saga_id = :saga_id',
             $this->tableName,
         );
 
         $statement = $this->pdo->prepare($sql);
-        $statement->execute(['saga_id' => $sagaId]);
+        $statement->execute([
+            'saga_type' => $this->sagaClass,
+            'saga_id' => $sagaId,
+        ]);
 
         /** @var array{version: int|string}|false $row */
         $row = $statement->fetch(PDO::FETCH_ASSOC);
