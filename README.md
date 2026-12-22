@@ -137,6 +137,11 @@ $eventBus->subscribe(SeatReserved::class, $manager);
 $eventBus->subscribe(TicketIssued::class, $manager);
 ```
 
+## Documentation
+
+* **C4 Architecture Model** — System Context, Container, and Component diagrams in [`docs/architecture/c4-model.md`](docs/architecture/c4-model.md)
+* **Architecture Decision Records (ADRs)** — key design decisions indexed in [`docs/adr/README.md`](docs/adr/README.md)
+
 ## Architecture Layers
 
 Dependency boundaries enforced by Deptrac (`deptrac.yaml`):
