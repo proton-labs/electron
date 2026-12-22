@@ -1,0 +1,50 @@
+{
+    "name": "proton-labs/electron",
+    "description": "Reactive Saga & Process Manager orbiting around domain events",
+    "type": "library",
+    "license": "MIT",
+    "require": {
+        "php": "^8.6",
+        "proton-labs/neutron": "^2.2"
+    },
+    "require-dev": {
+        "deptrac/deptrac": "^4.7",
+        "phpstan/phpstan": "^2.1",
+        "phpstan/phpstan-strict-rules": "^2.0",
+        "phpunit/phpunit": "^12.0"
+    },
+    "repositories": [
+        {
+            "type": "vcs",
+            "url": "https://github.com/proton-labs/proton"
+        },
+        {
+            "type": "vcs",
+            "url": "https://github.com/proton-labs/neutron"
+        }
+    ],
+    "autoload": {
+        "psr-4": {
+            "Electron\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Electron\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "phpstan": "phpstan analyse",
+        "deptrac": "deptrac analyse",
+        "test": "phpunit",
+        "check": [
+            "@phpstan",
+            "@deptrac",
+            "@test"
+        ]
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "minimum-stability": "stable"
+}
